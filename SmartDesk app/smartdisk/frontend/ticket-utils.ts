@@ -5,7 +5,7 @@
 // When the .NET backend sends data back, this file processes it.
 // ============================================================
 
-import type { Ticket, TicketStats } from "./src/types/ticket";
+import type { AuthUser, CustomerStats, Ticket, TicketStats, TicketSuggestion, Urgency } from "./src/types/ticket";
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5056";
 // --- VARIABLES ---
 // CAPITALS = a global rule for the whole app.
@@ -17,7 +17,30 @@ const URGENCY_LEVELS = ["LOW", "MEDIUM", "HIGH"];
 //   2. The .NET API (validates before saving)
 //   3. The dashboard (truncates long subjects in the list)
 // One number, defined once, used everywhere.
-const MAX_SUBJECT_LENGTH = 100;
+const MAX_SUBJECT_LENGTH = 500;
+
+// The complaint form only asks the AI for a hint once there is enough text to judge.
+// Same minimum as the .NET SuggestRequest validation.
+const MIN_SUGGEST_LENGTH = 15;
+
+// Urgency rank: a higher number = more urgent. Used to enforce
+// "a customer may raise the AI's urgency but never lower it".
+const URGENCY_RANK: Record<Urgency, number> = { LOW: 0, MEDIUM: 1, HIGH: 2 };
+
+// Can the customer pick `level`, given what the AI suggested?
+// No AI suggestion (AI unavailable) = any level is allowed.
+const canRaiseTo = (aiUrgency: Urgency | null, level: Urgency): boolean =>
+  aiUrgency === null || URGENCY_RANK[level] >= URGENCY_RANK[aiUrgency];
+
+// Customers only see two states. "open" (not picked up yet) also counts as Processing.
+const customerStatusLabel = (ticket: Ticket): "Processing" | "Completed" =>
+  ticket.status === "completed" ? "Completed" : "Processing";
+
+// Customer dashboard numbers: Total | Processing | Completed.
+const getCustomerStats = (ticketArray: Ticket[]): CustomerStats => {
+  const completed = ticketArray.filter((t) => t.status === "completed").length;
+  return { total: ticketArray.length, processing: ticketArray.length - completed, completed };
+};
 
 // Format check only — confirms the string looks like an email
 // (something@something.tld), not that the address actually exists.
@@ -57,7 +80,7 @@ const tickets: Ticket[] = [
     customer: "Mikkel Holm",
     email: "mikkel@example.com",
     subject: "Battery not charging past 40 percent",
-    status: "resolved",
+    status: "completed",
     urgency: "MEDIUM",
     createdAt: "2026-07-12T14:30:00.000Z",
   },
@@ -153,34 +176,6 @@ const getTicketStats=(ticketArray: Ticket[]): TicketStats=>{
     };
 };
 
-// --- ---------- TEST. -------------
-console.log("── createTicket ──────────────────────────");
-const myTicket = createTicket("Farika","Farika@test.com","Walker wheelchair broken");
-console.log(myTicket);
-
-console.log("\n── getUrgencyLevel ───────────────────────");
-console.log(getUrgencyLevel(90));  // HIGH
-console.log(getUrgencyLevel(60));  // MEDIUM
-console.log(getUrgencyLevel(20));  // LOW
- 
-console.log("\n── formatTicketLabel ─────────────────────");
-console.log(formatTicketLabel(tickets[0]));
- 
-console.log("\n── getOpenTickets ────────────────────────");
-const open = getOpenTickets(tickets);
-console.log("Open:", open.length, "of", tickets.length);
- 
-console.log("\n── getTicketsByUrgency ───────────────────");
-const highOnly = getTicketsByUrgency(tickets, "HIGH");
-console.log("HIGH tickets:", highOnly.length);
-highOnly.forEach((t) => console.log(" →", t.customer));
- 
-console.log("\n── formatAllTickets ──────────────────────");
-formatAllTickets(tickets).forEach((label) => console.log(label));
- 
-console.log("\n── getTicketStats ────────────────────────");
-console.log(getTicketStats(tickets));
-
 // ------------- ASYNC Functions - talking to .NET backend -------------
 
 //fetchTickets()
@@ -221,7 +216,7 @@ class AuthError extends Error {
   }
 }
 
-const login = async (email: string, password: string): Promise<string> => {
+const login = async (email: string, password: string): Promise<AuthUser> => {
   const response = await fetch(`${API_URL}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -230,8 +225,77 @@ const login = async (email: string, password: string): Promise<string> => {
   if (!response.ok) {
     throw new AuthError("Invalid email or password", response.status);
   }
-  const data = await response.json();
-  return data.token;
+  // { token, name, email, role } — the role decides staff or customer view.
+  return await response.json();
+};
+
+// demoLogin()
+// "Try as customer / Try as staff" buttons. No password is sent or stored in the
+// frontend — the server hands out a token for its demo account of that role.
+// Throws AuthError for 4xx answers (e.g. 429 = too many tries), which are not worth retrying.
+// The browser remembers its demo key per role, so clicking "Try as customer" again
+// returns to the same demo customer and their complaints. Storage can be blocked
+// (private window, cleared site data) — then the visitor just gets a fresh demo account.
+const demoKeyStorage = (role: AuthUser["role"]) => `smartdesk-demo-key-${role}`;
+const readDemoKey = (role: AuthUser["role"]): string | null => {
+  try { return localStorage.getItem(demoKeyStorage(role)); } catch { return null; }
+};
+const saveDemoKey = (role: AuthUser["role"], key: string) => {
+  try { localStorage.setItem(demoKeyStorage(role), key); } catch { /* not critical */ }
+};
+
+const demoLogin = async (role: AuthUser["role"]): Promise<AuthUser> => {
+  const response = await fetch(`${API_URL}/api/auth/demo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ role, demoKey: readDemoKey(role) }),
+  });
+  if (!response.ok) {
+    const message = response.status === 429
+      ? "Too many demo logins. Please wait a minute and try again."
+      : "The demo account is not available right now.";
+    throw new AuthError(message, response.status);
+  }
+  const user: AuthUser = await response.json();
+  if (user.demoKey) saveDemoKey(role, user.demoKey);
+  return user;
+};
+
+// register()
+// Customer sign-up. Returns the same AuthUser as login, so the user is signed in right away.
+// Throws AuthError with the server's message (e.g. email already taken).
+const register = async (name: string, email: string, password: string): Promise<AuthUser> => {
+  const response = await fetch(`${API_URL}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, email, password }),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    const message = response.status === 409
+      ? "An account with this email already exists"
+      : data?.message ?? "Could not create the account. Check your details.";
+    throw new AuthError(message, response.status);
+  }
+  return await response.json();
+};
+
+// suggestTicket()
+// Live AI hint while the customer types. Returns null when the AI is unavailable
+// (the server answers 204) or anything else goes wrong — the form then shows no hint.
+const suggestTicket = async (text: string, token: string, signal?: AbortSignal): Promise<TicketSuggestion | null> => {
+  try {
+    const response = await fetch(`${API_URL}/api/tickets/suggest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+      body: JSON.stringify({ text }),
+      signal,
+    });
+    if (response.status !== 200) return null;
+    return await response.json();
+  } catch {
+    return null;
+  }
 };
 
 // fetchTicketsById()
@@ -264,10 +328,13 @@ const fetchTicketById = async (ticketId: number, token: string) => {
 // The customer portal form calls this when submitted.
 // It sends the ticket data to the .NET backend.
 // The backend saves it to PostgreSQL and returns the saved ticket with a database ID.
-const submitTicket = async (customerName: string, email: string, subject: string, token: string)=>{
+const submitTicket = async (customerName: string, email: string, subject: string,
+                            requestedUrgency: Urgency | null, token: string): Promise<Ticket | null>=>{
   try{
 
-    const ticketData = createTicket (customerName,email,subject);
+    // Only what the customer entered. The server sets id, status, urgency and owner.
+    // requestedUrgency only counts if it is higher than the AI's — the server enforces that.
+    const ticketData = { customer: customerName, email, subject, requestedUrgency };
     const response = await fetch (`${API_URL}/api/tickets`,{
 
       // Default fetch method is GET. Must explicitly set POST.
@@ -308,7 +375,7 @@ const submitTicket = async (customerName: string, email: string, subject: string
 // PATCH updates part of an existing record — just the status field.
 // PUT would replace the whole ticket. PATCH only touches what changed.
 
-const updateTicketStatus = async (ticketId: number, newStatus: string, token: string)=>{
+const updateTicketStatus = async (ticketId: number, newStatus: Ticket["status"], token: string): Promise<Ticket | null>=>{
   try{
     const response= await fetch (`${API_URL}/api/tickets/${ticketId}`, {
     method :"PATCH",
@@ -340,7 +407,7 @@ const updateTicketStatus = async (ticketId: number, newStatus: string, token: st
 // fetchTickets().then(tickets => console.log("Fetched:", tickets.length));
  
 // console.log("── submitTicket ──────────────────────────");
-// submitTicket("Farika", "farika@test.com", "Test ticket")
+// submitTicket("Farika", "farika@test.com", "Test ticket", null, token)
 //   .then(saved => console.log("Saved:", saved));
 
 // -------------- SORTING --------------------
@@ -361,12 +428,10 @@ const sortByDate = (ticketArray: Ticket[]):Ticket[]=>{
 };
 
 // By STATUS
+// Not-yet-started first, then in progress, completed last.
+const statusOrder: Record<Ticket["status"], number> = { open: 0, processing: 1, completed: 2 };
 const sortByStatus= (ticketArray: Ticket[]):Ticket[]=>{
-  return[...ticketArray].sort((a,b)=>{
-    if (a.status==="open" && b.status==="resolved")return -1;
-    if (a.status==="resolved" && b.status==="open")return -1;
-    return 0
-  });
+  return[...ticketArray].sort((a,b)=> statusOrder[a.status] - statusOrder[b.status]);
 };
 
 // ------------------ SEARCHING ---------------------
@@ -420,5 +485,7 @@ export { tickets, createTicket, getOpenTickets, getTicketStats,
          formatAllTickets, getTicketsByUrgency,
          sortByUrgency, sortByDate, sortByStatus,
          searchTickets, TicketQueue, isValidEmail, API_URL,
-         login, AuthError,
-         fetchTickets, submitTicket, updateTicketStatus };
+         login, demoLogin, register, AuthError,
+         fetchTickets, submitTicket, suggestTicket, updateTicketStatus,
+         MAX_SUBJECT_LENGTH, MIN_SUGGEST_LENGTH, URGENCY_RANK, canRaiseTo,
+         customerStatusLabel, getCustomerStats };

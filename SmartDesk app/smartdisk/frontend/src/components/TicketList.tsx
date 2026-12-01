@@ -5,8 +5,10 @@ import type { Ticket } from "../types/ticket";
 
 interface TicketListProps{
   tickets: Ticket[];
+  viewer?: "staff" | "customer";
+  onStatusChange?: (ticket: Ticket, status: Ticket["status"]) => void;
 }
-function TicketList({tickets}:TicketListProps){
+function TicketList({tickets, viewer = "staff", onStatusChange}:TicketListProps){
    // Always handle the empty state. What does the user see
   // before data loads? A blank screen is confusing.
 
@@ -20,7 +22,7 @@ function TicketList({tickets}:TicketListProps){
         // React uses key to track which item is which when the list
         // updates. Without key, React re-renders everything.
         // With key, it only updates what changed. Always use a unique ID.
-            <TicketCard key ={ticket.id} ticket={ticket}/>
+            <TicketCard key ={ticket.id} ticket={ticket} viewer={viewer} onStatusChange={onStatusChange}/>
         ))}
     </div>
  );
