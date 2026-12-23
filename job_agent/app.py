@@ -1,11 +1,11 @@
 import os
-from urllib import response
+
 
 import streamlit as st
 from dotenv import load_dotenv
 from groq import Groq
 from pypdf import PdfReader
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
@@ -41,13 +41,25 @@ class JobRequirements(BaseModel):
     responsibilities: list[str]
 
 class JobMatchResult(BaseModel):
-    match_score: int
+    match_score: int= Field(ge=0, le=100)   # ge = at least 0, le = at most 100
     matching_skills: list[str]
     missing_skills: list[str]
     not_evidenced_skills: list[str]
     experience_match: str    
     recommendations: list[str]
     interview_questions: list[str]
+
+   
+   
+def clean_json_text(text):
+    text = text.strip()
+#block exists because AI models often wrap their answer in markdown code fences, Pydantic can't read the fences, so the code cuts them off first.
+    if text.startswith("```"):
+        text = text.removeprefix("```json")
+        text = text.removeprefix("```")
+        text = text.removesuffix("```")
+        text = text.strip()
+    return text
 
 
 # Pypdf=> read the pdf file and extract the text from it 
@@ -70,7 +82,7 @@ def extract_text_from_pdf(pdf_file):
 
 def extract_candidate_profile(
     resume_text,
-    client,
+    client, # the Groq API connection
     model_name
 ):
     prompt = f"""
@@ -107,25 +119,19 @@ Rules:
                 "content": prompt
             }
         ],
-        temperature=0
+        temperature=0, # It makes answers less random, so you get nearly the same output every time. But it doesn't stop the AI from inventing things.
+        max_tokens=1500
     )
+    if response.choices[0].finish_reason == "length":
+     raise ValueError("AI answer was cut off. Try increasing max_tokens.")
+   
 
-    result_text = (
-        response.choices[0]
-        .message.content
-        .strip()
-    )
-
-    if result_text.startswith("```"):
-        result_text = result_text.removeprefix("```json")
-        result_text = result_text.removeprefix("```")
-        result_text = result_text.removesuffix("```")
-        result_text = result_text.strip()
+    result_text = clean_json_text(response.choices[0].message.content)
 
 
     profile = CandidateProfile.model_validate_json(
         result_text
-    )
+    ) # pass the result_text to the CandidateProfile model to validate and parse the JSON into a CandidateProfile object
 
     return profile
 
@@ -172,18 +178,11 @@ Rules:
         temperature=0,
         max_tokens=1500
     )
+    if response.choices[0].finish_reason == "length":
+     raise ValueError("AI answer was cut off. Try increasing max_tokens.")
+    
 
-    result_text = (
-        response.choices[0]
-        .message.content
-        .strip()
-    )
-
-    if result_text.startswith("```"):
-        result_text = result_text.removeprefix("```json")
-        result_text = result_text.removeprefix("```")
-        result_text = result_text.removesuffix("```")
-        result_text = result_text.strip()
+    result_text = clean_json_text(response.choices[0].message.content)
 
     job_requirements = (
         JobRequirements.model_validate_json(
@@ -217,7 +216,7 @@ Return ONLY valid JSON using this structure:
   "matching_skills": ["skill"],
   "missing_skills": ["skill"],
   "not_evidenced_skills": ["skill"],
-  "experience_match": "short explanation"
+  "experience_match": "short explanation",
   "recommendations": ["recommendation"],
   "interview_questions": ["question"]
 }}
@@ -251,34 +250,21 @@ Rules:
                 "content": prompt
             }
         ],
-        temperature=0
+        temperature=0,
+        max_tokens=2500
     )
 
-    result_text = (
-        response.choices[0]
-        .message.content
-        .strip()
-    )
+    if response.choices[0].finish_reason == "length":
+     raise ValueError("AI answer was cut off. Try increasing max_tokens.")
 
-    if result_text.startswith("```"):
-        result_text = result_text.removeprefix(
-            "```json"
-        )
-        result_text = result_text.removeprefix(
-            "```"
-        )
-        result_text = result_text.removesuffix(
-            "```"
-        )
-        result_text = result_text.strip()
-
-    match_result = (
-        JobMatchResult.model_validate_json(
-            result_text
-        )
-    )
-
+    result_text = clean_json_text(response.choices[0].message.content)
+    match_result = JobMatchResult.model_validate_json(result_text)
     return match_result
+  
+   # AI makes up the number in call 3
+    
+
+   
 
 st.set_page_config(
     page_title="AI Job Search Agent",
@@ -470,7 +456,7 @@ if analyse_button:
         ):
             st.write(f"⚠️ {skill}")
 
-        st.write("### Experience Match")
+    st.write("### Experience Match")
 
     st.write(
         match_result.experience_match
@@ -488,3 +474,4 @@ if analyse_button:
         start=1
     ):
         st.write(f"{index}. {question}")
+
