@@ -1,5 +1,22 @@
-.DS_Store
-*.docx
-node_modules/
+# Environment variables and secrets
 .env
 .env.local
+.env.*.local
+
+# .NET build outputs
+bin/
+obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# macOS
+.DS_Store
+
+# Node
+node_modules/
+
+# Personal documents
+*.docx
